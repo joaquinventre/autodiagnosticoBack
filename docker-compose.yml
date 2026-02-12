@@ -1,0 +1,71 @@
+services:
+  inti:
+    build:
+      context: .
+    volumes:
+      - ./src:/app/src
+    env_file:
+      - .env
+    restart: always
+    networks:
+      - inti-network
+    depends_on:
+      - db
+      - redis
+    labels:
+      - 'traefik.enable=true'
+      - 'traefik.http.routers.inti.rule=Host(`api.tg.inti.gob.ar`)'
+      - 'traefik.http.routers.inti.tls=true'
+      - 'traefik.http.routers.inti.entrypoints=https'
+      # Security headers
+      - 'traefik.http.middlewares.security-headers.headers.frameDeny=true'
+      - 'traefik.http.middlewares.security-headers.headers.browserXssFilter=true'
+      - 'traefik.http.routers.inti.middlewares=security-headers'
+  db:
+    container_name: inti-postgres
+    image: postgres:16.3
+    shm_size: 128mb
+    env_file:
+      - .env
+    ports:
+      - '${POSTGRES_BACKEND_PORT:-5435}:5432'
+    restart: always
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    networks:
+      - inti-network
+
+  redis:
+    image: redis:7.4.0
+    command: redis-server --requirepass ${REDIS_PASSWORD}
+    ports:
+      - '6380:6379'
+    networks:
+      - inti-network
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - redis_data:/data
+
+  celery:
+    build: .
+    command: celery -A src.celery_tasks.c_app worker --loglevel=INFO
+    volumes:
+      - .:/app
+    depends_on:
+      - redis
+    env_file:
+      - .env
+    restart: always
+    networks:
+      - inti-network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  inti-network:
+    driver: bridge
+    external: true
