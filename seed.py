@@ -1,7 +1,11 @@
 import asyncio
+import argparse
 import os
+import subprocess
+from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from datetime import datetime
 from sqlmodel import select
 
@@ -17,22 +21,87 @@ from src.db.models import (
 )
 
 
-async def create_session() -> AsyncSession:
-    async with AsyncSession(async_engine) as session:
-        return session
+DESTRUCTIVE_TABLES = [
+    "results",
+    "answers",
+    "questions",
+    "subcategories",
+    "categories",
+    "users",
+    "companies",
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Carga datos base minimizando riesgo de pérdida de datos.",
+    )
+    parser.add_argument(
+        "--allow-reset",
+        action="store_true",
+        help="Habilita TRUNCATE de tablas (destructivo).",
+    )
+    parser.add_argument(
+        "--backup-before-reset",
+        action="store_true",
+        help="Genera backup con pg_dump antes de truncar.",
+    )
+    parser.add_argument(
+        "--backup-dir",
+        default="backups",
+        help="Directorio de backups para pg_dump.",
+    )
+    return parser.parse_args()
+
+
+def create_backup(backup_dir: str) -> Path:
+    backup_path = Path(backup_dir)
+    backup_path.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    target = backup_path / f"db_backup_before_seed_{timestamp}.dump"
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        raise ValueError("DATABASE_URL no está definido para generar backup")
+
+    parsed_url = make_url(db_url.replace("+asyncpg", ""))
+    if parsed_url.drivername != "postgresql":
+        raise ValueError("El backup automático solo soporta PostgreSQL")
+
+    command = ["pg_dump", "--format=custom", "--file", str(target)]
+
+    env = os.environ.copy()
+    if parsed_url.password:
+        env["PGPASSWORD"] = parsed_url.password
+    if parsed_url.username:
+        command.extend(["--username", parsed_url.username])
+    if parsed_url.host:
+        command.extend(["--host", parsed_url.host])
+    if parsed_url.port:
+        command.extend(["--port", str(parsed_url.port)])
+    if parsed_url.database:
+        command.append(parsed_url.database)
+    else:
+        raise ValueError("DATABASE_URL no contiene nombre de base de datos")
+
+    subprocess.run(command, check=True, env=env)
+    return target
+
+
+async def maybe_reset_data(session: AsyncSession, allow_reset: bool):
+    if not allow_reset:
+        print(
+            "[SAFE MODE] Se preservan datos existentes. "
+            "Usá --allow-reset para habilitar limpieza total."
+        )
+        return
+
+    for table in DESTRUCTIVE_TABLES:
+        await session.execute(text(f"TRUNCATE TABLE {table} CASCADE"))
+    await session.commit()
 
 
 async def seed_data(session: AsyncSession):
-    # Primero limpiamos las tablas
-    await session.execute(text("TRUNCATE TABLE results CASCADE"))
-    await session.execute(text("TRUNCATE TABLE answers CASCADE"))
-    await session.execute(text("TRUNCATE TABLE questions CASCADE"))
-    await session.execute(text("TRUNCATE TABLE subcategories CASCADE"))
-    await session.execute(text("TRUNCATE TABLE categories CASCADE"))
-    await session.execute(text("TRUNCATE TABLE users CASCADE"))
-    await session.execute(text("TRUNCATE TABLE companies CASCADE"))
-    # await session.execute(text("TRUNCATE TABLE start_config CASCADE"))
-    await session.commit()
+    # Limpieza opcional: por defecto no se ejecuta para evitar pérdida accidental.
 
     categories_data = [
         {
@@ -4205,11 +4274,16 @@ async def seed_data(session: AsyncSession):
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 
-async def run_seed():
+async def run_seed(args: argparse.Namespace):
     """Función principal para ejecutar el seed"""
     try:
-        session = await create_session()
-        await seed_data(session)
+        if args.allow_reset and args.backup_before_reset:
+            backup_file = create_backup(args.backup_dir)
+            print(f"Backup generado en: {backup_file}")
+
+        async with AsyncSession(async_engine) as session:
+            await maybe_reset_data(session, args.allow_reset)
+            await seed_data(session)
         print("Seed completed successfully")
     except Exception as e:
         print(f"Error during seed: {str(e)}")
@@ -4217,4 +4291,5 @@ async def run_seed():
 
 
 if __name__ == "__main__":
-    asyncio.run(run_seed())
+    cli_args = parse_args()
+    asyncio.run(run_seed(cli_args))
